@@ -1,0 +1,74 @@
+# TokenPilot pricing table (USD per 1K tokens).
+# Used by RequestLogger to compute cost_input_usd, cost_output_usd, and savings.
+# Local models have zero cost. Update as providers change prices.
+
+models:
+  # OpenAI
+  gpt-4o-mini:
+    provider: openai
+    input_per_1k: 0.000150
+    output_per_1k: 0.000600
+  gpt-4o:
+    provider: openai
+    input_per_1k: 0.002500
+    output_per_1k: 0.010000
+  gpt-4-turbo:
+    provider: openai
+    input_per_1k: 0.010000
+    output_per_1k: 0.030000
+  gpt-3.5-turbo:
+    provider: openai
+    input_per_1k: 0.000500
+    output_per_1k: 0.001500
+
+  # Anthropic
+  claude-3-5-sonnet-latest:
+    provider: anthropic
+    input_per_1k: 0.003000
+    output_per_1k: 0.015000
+  claude-3-5-haiku-latest:
+    provider: anthropic
+    input_per_1k: 0.000800
+    output_per_1k: 0.004000
+  claude-3-opus-latest:
+    provider: anthropic
+    input_per_1k: 0.015000
+    output_per_1k: 0.075000
+
+  # Google
+  gemini-1.5-flash:
+    provider: google
+    input_per_1k: 0.000075
+    output_per_1k: 0.000300
+  gemini-1.5-pro:
+    provider: google
+    input_per_1k: 0.001250
+    output_per_1k: 0.005000
+
+  # Groq
+  llama-3.1-70b-versatile:
+    provider: groq
+    input_per_1k: 0.000590
+    output_per_1k: 0.000790
+
+  # DeepSeek
+  deepseek-chat:
+    provider: deepseek
+    input_per_1k: 0.000140
+    output_per_1k: 0.000280
+
+  # Ollama (local; free)
+  ollama/llama3.1:
+    provider: ollama
+    input_per_1k: 0.0
+    output_per_1k: 0.0
+
+  # Embeddings
+  text-embedding-3-small:
+    provider: openai
+    input_per_1k: 0.000020
+    output_per_1k: 0.0
+  text-embedding-3-large:
+    provider: openai
+    input_per_1k: 0.000130
+    output_per_1k: 0.0

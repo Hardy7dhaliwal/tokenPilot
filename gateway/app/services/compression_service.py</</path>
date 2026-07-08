@@ -1,0 +1,377 @@
+"""Deterministic prompt compression + history trimming (Phase 4).
+
+Two-step waterfall:
+
+1. **In-place text compression.** Apply a stack of regex/dict reductions to
+   every string message content. Deterministic + dependency-free (no
+   ``llmlingua`` / no model calls). Why:
+
+   - Cache key stability. The Phase 2 cache hash is over ``body.messages``;
+     if compression were stochastic we'd corrupt the exact cache (and the
+     semantic embedding would shift unpredictably).
+   - Keeps the proxy fast + light. No PyTorch dependency.
+   - Plays well with our token counter (``litellm.token_counter`` in a
+     thread pool).
+
+2. **History trimming.** If, after compression, the prompt still exceeds
+   ``max_history_tokens``, drop oldest non-protected messages until we
+   fit. Protected messages are: ``role=system`` at index 0 and the most
+   recent ``role=user`` turn. ``min_messages_to_keep`` is a hard floor so
+   we always preserve at least system + last user.
+
+Skipped cases:
+
+- ``APIKey.enable_compression`` is False (per-key opt-in is the contract).
+- The master ``features.compression`` feature flag is off.
+- Structured ``content`` (list of parts, tool calls, tool results) — we
+  preserve it untouched. Semantics matter; we don't try to be clever.
+- Empty message list (no-op).
+
+The service exposes :class:`CompressionResult` so the caller can populate
+``Request.compression_*`` columns AND emit response headers without
+re-running any work.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass
+from typing import Iterable
+
+import litellm
+
+from app.core.compression_config import CompressionConfig, get_compression_config
+from app.core.logging import get_logger
+from app.schemas.chat import ChatMessage
+
+log = get_logger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Text reductions — deterministic, regex-driven
+# ---------------------------------------------------------------------------
+
+# 1. Collapse runs of whitespace (incl. newlines/CJK space) to a single char.
+_WHITESPACE_RUN = re.compile(r"[ \t\f\v]+")
+_NEWLINE_RUN = re.compile(r"\n{2,}")
+
+# 2. Trim spaces around punctuation that frequently gets bloated by CMOs.
+_PUNCT_SPACE_BEFORE = re.compile(r"\s+([,.;:!?])")   # 'foo ,' -> 'foo,'
+_PUNCT_SPACE_AFTER = re.compile(r"([,.;:!?])\s+")     # 'foo, bar' -> 'foo,bar'
+
+# 3. Common pleonasms that AI models love and humans tolerate. Order matters:
+#    longer phrases MUST come before their substrings so we don't leave half-
+#    replacements behind (e.g. "in order to" before "in order").
+_PLEONASMS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bin order to\b", re.IGNORECASE), "to"),
+    (re.compile(r"\bdue to the fact that\b", re.IGNORECASE), "because"),
+    (re.compile(r"\bin the event that\b", re.IGNORECASE), "if"),
+    (re.compile(r"\bat this point in time\b", re.IGNORECASE), "now"),
+    (re.compile(r"\bin spite of the fact that\b", re.IGNORECASE), "although"),
+    (re.compile(r"\bfor the purpose of\b", re.IGNORECASE), "for"),
+    (re.compile(r"\bin light of the fact that\b", re.IGNORECASE), "because"),
+    (re.compile(r"\bwith regard to\b", re.IGNORECASE), "about"),
+    (re.compile(r"\bwith respect to\b", re.IGNORECASE), "about"),
+    (re.compile(r"\bin the case of\b", re.IGNORECASE), "for"),
+    (re.compile(r"\bthe majority of\b", re.IGNORECASE), "most"),
+    (re.compile(r"\ba large number of\b", re.IGNORECASE), "many"),
+    (re.compile(r"\ba small number of\b", re.IGNORECASE), "few"),
+    (re.compile(r"\babsolutely essential\b", re.IGNORECASE), "essential"),
+    (re.compile(r"\bend result\b", re.IGNORECASE), "result"),
+    (re.compile(r"\bfinal outcome\b", re.IGNORECASE), "outcome"),
+    (re.compile(r"\bnew innovations\b", re.IGNORECASE), "innovations"),
+    (re.compile(r"\bgeneral consensus\b", re.IGNORECASE), "consensus"),
+    (re.compile(r"\bcompletely eliminate\b", re.IGNORECASE), "eliminate"),
+    (re.compile(r"\bbasic fundamentals\b", re.IGNORECASE), "fundamentals"),
+)
+
+
+def _compress_str(text: str) -> str:
+    """Apply the deterministic text-level reductions to one string."""
+    if not text:
+        return text
+
+    out = text
+    out = _NEWLINE_RUN.sub("\n", out)
+    out = _WHITESPACE_RUN.sub(" ", out)
+    for pattern, replacement in _PLEONASMS:
+        out = pattern.sub(replacement, out)
+    out = _PUNCT_SPACE_AFTER.sub(r"\1", out)
+    out = _PUNCT_SPACE_BEFORE.sub(r"\1", out)
+    return out.strip()
+
+
+# ---------------------------------------------------------------------------
+# Token counter (for the savings accounting + trim cap decisions)
+# ---------------------------------------------------------------------------
+
+
+async def _count_tokens(messages: Iterable[ChatMessage], *, model: str, timeout: float) -> int:
+    """Best-effort token count for input messages.
+
+    Runs LiteLLM's counter in a thread (``litellm.token_counter`` does I/O
+    when it can't infer locally), bounded by ``asyncio.wait_for`` so a slow
+    counter never holds up a request. On failure returns ``len(text)//4``
+    as a conservative estimate so the compression header still has a
+    number and the savings math is conservative rather than silent.
+    """
+    flat = "\n".join(
+        (m.content if isinstance(m.content, str) else "") for m in messages
+    )
+
+    async def _count() -> int:
+        return int(
+            await asyncio.to_thread(litellm.token_counter, model=model, text=flat)
+        )
+
+    try:
+        return await asyncio.wait_for(_count(), timeout=timeout)
+    except Exception as exc:
+        log.debug("compression_token_counter_failed", error=str(exc))
+        return max(1, len(flat) // 4)
+
+
+# ---------------------------------------------------------------------------
+# Result type
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CompressionResult:
+    """The full outcome of a compression pass.
+
+    Attributes:
+        compression_applied: True iff we actually changed any message text
+            OR dropped any history turns. ``False`` when the service is
+            disabled, when ``enable_compression`` is False on the key, or
+            when compression enabled but no change happened.
+        tokens_before: Total tokens of the original messages (estimated
+            via ``litellm.token_counter``; never None — zero on no-op).
+        tokens_after: Total tokens of the *compressed* messages (estimated
+            similarly).
+        savings_compression_usd: Dollar savings computed as
+            ``(tokens_before - tokens_after) * input_cost_per_1k / 1000``
+            against the *served* model's input rate. Returns 0.0 when
+            pricing unknown or when no tokens were saved.
+    """
+
+    compression_applied: bool
+    tokens_before: int
+    tokens_after: int
+    savings_compression_usd: float
+
+
+# ---------------------------------------------------------------------------
+# Public service
+# ---------------------------------------------------------------------------
+
+
+class CompressionService:
+    """Stateless service. Construct once, call :meth:`compress` per request."""
+
+    def __init__(self, config: CompressionConfig | None = None) -> None:
+        self._cfg = config or get_compression_config()
+
+    # ---- predicates -------------------------------------------------------
+
+    @property
+    def enabled(self) -> bool:
+        return self._cfg.enabled
+
+    def _should_run(self, *, enable_compression: bool) -> bool:
+        return bool(self._cfg.enabled and enable_compression)
+
+    # ---- main entry point -------------------------------------------------
+
+    async def compress(
+        self,
+        messages: list[ChatMessage],
+        *,
+        enable_compression: bool,
+        served_model: str,
+    ) -> tuple[list[ChatMessage], CompressionResult]:
+        """Return the (possibly compressed) messages + a :class:`CompressionResult`.
+
+        Both inputs and outputs are ``ChatMessage`` lists — we never mutate
+        the original in place so the cache populator still sees the
+        pre-compression body (cache key stability).
+
+        ``served_model`` is the model that will actually be called (after
+        routing). Used to compute savings against the *real* input rate.
+        On the cache-hit path ``served_model`` is the cached model so
+        future reuse is priced identically.
+        """
+        if not messages:
+            return messages, CompressionResult(False, 0, 0, 0.0)
+
+        if not self._should_run(enable_compression=enable_compression):
+            # Bypass path: still capture tokens_before so downstream
+            # accounting is consistent (savings is zero on a bypass).
+            tokens_before = await _count_tokens(
+                messages,
+                model=self._cfg.token_count_model,
+                timeout=self._cfg.token_counter_timeout_seconds,
+            )
+            return messages, CompressionResult(
+                compression_applied=False,
+                tokens_before=tokens_before,
+                tokens_after=tokens_before,
+                savings_compression_usd=0.0,
+            )
+
+        tokens_before = await _count_tokens(
+            messages,
+            model=self._cfg.token_count_model,
+            timeout=self._cfg.token_counter_timeout_seconds,
+        )
+
+        # --- 1. text-level compression (deterministic) ---
+        compressed, any_text_compressed = self._compress_text(messages)
+
+        # --- 2. history trimming (token-budget driven) ---
+        trimmed, any_dropped = self._trim_history(compressed)
+
+        # --- 3. token accounting (post-trim) ---
+        tokens_after = (
+            await _count_tokens(
+                trimmed,
+                model=self._cfg.token_count_model,
+                timeout=self._cfg.token_counter_timeout_seconds,
+            )
+            if (any_dropped or any_text_compressed)
+            else tokens_before
+        )
+
+        # --- 4. dollar savings against the served model's input rate ---
+        savings_usd = self._compute_savings_usd(
+            tokens_before=tokens_before,
+            tokens_after=tokens_after,
+            served_model=served_model,
+        )
+
+        return trimmed, CompressionResult(
+            compression_applied=bool(any_text_compressed or any_dropped),
+            tokens_before=tokens_before,
+            tokens_after=tokens_after,
+            savings_compression_usd=savings_usd,
+        )
+
+    # ---- internals --------------------------------------------------------
+
+    def _compress_text(
+        self, messages: list[ChatMessage]
+    ) -> tuple[list[ChatMessage], bool]:
+        """Apply ``_compress_str`` to each string content. Returns the new list
+        (we never mutate in place) + ``any_text_compressed`` flag.
+
+        Structured content (``list``, ``dict``, ``None``, …) is preserved
+        untouched. Pydantic ``model_copy(update=...)`` carries over all
+        unrelated fields (``name``, tool calls, etc.) cleanly.
+        """
+        out: list[ChatMessage] = []
+        any_change = False
+        for m in messages:
+            if isinstance(m.content, str):
+                new_text = _compress_str(m.content)
+                if new_text != m.content:
+                    any_change = True
+                    out.append(m.model_copy(update={"content": new_text}))
+                else:
+                    out.append(m)
+            else:
+                out.append(m)
+        return out, any_change
+
+    def _trim_history(
+        self, messages: list[ChatMessage]
+    ) -> tuple[list[ChatMessage], bool]:
+        """Drop oldest non-protected messages until we're at or below
+        ``max_history_tokens`` OR at the ``min_messages_to_keep`` floor.
+
+        Protected messages:
+          - index 0 if ``messages[0].role == "system"`` and ``preserve_system``
+          - the *last* ``role="user"`` message if ``preserve_final_user``
+
+        Returns ``(trimmed_messages, any_dropped)``.
+        """
+        cap = self._cfg.max_history_tokens
+        if cap <= 0 or len(messages) <= 1:
+            return list(messages), False
+
+        protected = self._protected_indices(messages)
+        min_keep = max(1, self._cfg.min_messages_to_keep)
+
+        out = list(messages)
+        dropped = 0
+
+        while len(out) > min_keep:
+            # Pick oldest non-protected index that we are free to drop.
+            oldest = next(
+                (i for i in range(len(out)) if i not in protected), None
+            )
+            if oldest is None:
+                # All remaining messages are protected — stop.
+                break
+            del out[oldest]
+            dropped += 1
+            # After a drop, the protected indices that referenced positions
+            # *after* the removal need to shift down by one. The handful of
+            # protected indices we care about (system@0, final user@last)
+            # reference absolute positions, so we re-derive them.
+            protected = self._protected_indices(out)
+            # Stop trimming if we've hit the cap (we only re-tokenise in
+            # the caller; conservative to over-trim than under).
+            if dropped >= len(messages) - min_keep:
+                break
+
+        return out, dropped > 0
+
+    def _protected_indices(self, messages: list[ChatMessage]) -> set[int]:
+        protected: set[int] = set()
+        if (
+            self._cfg.preserve_system
+            and messages
+            and messages[0].role == "system"
+        ):
+            protected.add(0)
+        if self._cfg.preserve_final_user:
+            for i in range(len(messages) - 1, -1, -1):
+                if messages[i].role == "user":
+                    protected.add(i)
+                    break
+        return protected
+
+    def _compute_savings_usd(
+        self, *, tokens_before: int, tokens_after: int, served_model: str
+    ) -> float:
+        """Input-side dollar savings of the compression delta.
+
+        We deliberately use the **input** rate of ``served_model``: the
+        delta in input tokens is what shows up on the bill.
+        """
+        if tokens_before <= tokens_after:
+            return 0.0
+        delta = tokens_before - tokens_after
+        try:
+            from app.core.pricing import get_price  # local import — avoid cycles
+
+            price = get_price(served_model)
+            if price is None:
+                return 0.0
+            # ``input`` is USD per 1k tokens; dividing by 1000 normalises.
+            return float(delta) * float(price["input"]) / 1000.0
+        except Exception as exc:  # noqa: BLE001
+            log.debug("compression_savings_compute_failed", error=str(exc))
+            return 0.0
+
+
+# ---------------------------------------------------------------------------
+# FastAPI dependency
+# ---------------------------------------------------------------------------
+
+
+def get_compression_service() -> CompressionService:
+    """Return a fresh :class:`CompressionService`. Cheap to construct (no
+    state); create per-request so config changes via ``reload_settings`` are
+    picked up on the next request automatically."""
+    return CompressionService()

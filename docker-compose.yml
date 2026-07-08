@@ -1,0 +1,68 @@
+# TokenPilot compose stack.
+# Phase 1 uses postgres + gateway (and optionally ollama). Redis and the dashboard
+# join in later phases; we declare them now so you don't need to edit this file later.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tokenpilot
+      POSTGRES_PASSWORD: tokenpilot
+      POSTGRES_DB: tokenpilot
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tokenpilot -d tokenpilot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    # Pull a model before use: docker compose exec ollama ollama pull llama3.1
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://tokenpilot:tokenpilot@postgres:5432/tokenpilot
+      DATABASE_URL_SYNC: postgresql+psycopg2://tokenpilot:tokenpilot@postgres:5432/tokenpilot
+      OLLAMA_API_BASE: http://ollama:11434
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8080:8080"
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8080"
+
+volumes:
+  postgres-data:
+  ollama-data:

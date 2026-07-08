@@ -1,0 +1,120 @@
+# TokenPilot YAML defaults. Override via env vars (see .env.example).
+# Documentation: docs/architecture.md
+
+app:
+  host: 0.0.0.0
+  port: 8080
+  log_level: INFO
+
+providers:
+  openai:
+    enabled: true
+  anthropic:
+    enabled: true
+  google:
+    enabled: true
+  groq:
+    enabled: true
+  deepseek:
+    enabled: true
+  together:
+    enabled: true
+  ollama:
+    enabled: true
+    base_url: http://localhost:11434
+
+# Fallback order when a provider fails. Phase 1 uses this order for explicit
+# per-model fallback (Phase 3 wires automatic fallback through the router).
+fallback:
+  order:
+    - openai
+    - anthropic
+    - ollama
+
+streaming:
+  chunk_timeout_seconds: 30
+  executor_max_workers: 8
+
+# Feature flags. Phase 2 + 3 + 4 are wired; all global kills (switch off in
+# dev when you want to isolate which layer is misbehaving).
+features:
+  cache: true           # Phase 2: exact + semantic cache (Redis)
+  router: true          # Phase 3: complexity-based routing + cascade
+  compression: true     # Phase 4: prompt compression + history trimming
+
+# Phase 2 cache configuration. Per-key overrides live on the ``api_keys`` row
+# (``exact_cache_ttl``, ``semantic_cache_ttl``); these are global fallbacks.
+cache:
+  enabled: true                     # master kill-switch; SET CACHE_ENABLED=0 to disable
+  redis_url: redis://localhost:6379/0
+  # Embedding model for semantic cache. Must be reachable through LiteLLM.
+  embedding_model: openai/text-embedding-3-small
+  # Default TTLs when the APIKey row doesn't override them.
+  exact_default_ttl_seconds: 86400      # 24h
+  semantic_default_ttl_seconds: 3600    # 1h
+  # Cosine similarity threshold for semantic cache hits (0.0 - 1.0).
+  semantic_threshold: 0.97
+  # Hard cap on entries scanned per lookup. Bounds latency on buckets that
+  # get too warm; raise if you expect many concurrent topics per key.
+  semantic_max_scan: 500
+  # Truncate the embedding input to this many characters (system + last user).
+  semantic_max_input_chars: 8000
+  # Embedding request timeout (seconds). On timeout we treat as cache miss.
+  embedding_timeout_seconds: 10
+
+# Phase 3 router configuration. The router sits BETWEEN cache and the
+# LiteLLM call. A request flow is:
+#   cache → router → cascade (if enabled) → LiteLLM
+#
+# ``token_count`` thresholds map total prompt token count to a complexity
+# ``tier`` (1 = short, 2 = mid, 3 = long). Per (tier, policy) we pick a
+# concrete model. The matrix below is opinionated:
+#   * max_savings: always the cheapest tier-appropriate model
+#   * balanced:    mid-tier models per tier (cost / quality trade-off)
+#   * max_quality: always a premium model regardless of tier
+#
+# All ``dispatched_model`` values MUST appear in ``config/pricing.yaml`` —
+# otherwise ``compute_cost`` returns zeros and the savings accounting is wrong.
+router:
+  token_count_model: gpt-3.5-turbo        # cheap tokenizer used for tiering only
+  tiers:
+    cheap_max_tokens: 256
+    mid_max_tokens: 2048                  # above this -> tier 3
+  policies:
+    max_savings:
+      1: gpt-4o-mini
+      2: gpt-4o-mini
+      3: claude-3-5-haiku-latest
+    balanced:
+      1: gpt-4o-mini
+      2: gemini-1.5-flash
+      3: gpt-4o
+    max_quality:
+      1: gpt-4o
+      2: gpt-4o
+      3: claude-3-5-sonnet-latest
+  # Token-counting timeout (seconds). On timeout we fall back to the
+  # cheapest tier; cost of the inaccurate tier is acceptable vs. blocking.
+  token_counter_timeout_seconds: 2
+
+# Phase 4 compression. Per-key opt-in lives on ``api_keys.enable_compression``
+# and is the contract: the feature only applies to keys whose owner turned
+# it on. Compression runs AFTER the cache check (so cache keys remain stable
+# against the original pre-compression body) but BEFORE the router (so the
+# served tier reflects the actual prompt size).
+compression:
+  enabled: true                       # master kill-switch; also gated by features.compression
+  # Token-count budget after compression. If (compressed + already-trimmed)
+  # messages still exceed this we drop oldest non-protected turns (system
+  # prompt + last user message are always preserved) until we fit.
+  max_history_tokens: 6000
+  # Hard floor on the surviving message count — never trim below this many.
+  # 2 covers "system + final user" minimums.
+  min_messages_to_keep: 2
+  preserve_system: true
+  preserve_final_user: true
+  # Cheaper tier-2 budget bypass: the router's token_count_model is reused so
+  # both counters stay in sync. Override here only if you want a different
+  # tokenizer for the compression delta.
+  token_count_model: gpt-3.5-turbo
+  token_counter_timeout_seconds: 2

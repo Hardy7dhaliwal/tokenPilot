@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tokenpilot
+          POSTGRES_PASSWORD: tokenpilot
+          POSTGRES_DB: tokenpilot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tokenpilot -d tokenpilot_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://tokenpilot:tokenpilot@localhost:5432/tokenpilot_test
+      DATABASE_URL_SYNC: postgresql+psycopg2://tokenpilot:tokenpilot@localhost:5432/tokenpilot_test
+      LOG_LEVEL: WARNING
+      PYTHON_VERSION: "3.12"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        working-directory: gateway
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Lint (ruff)
+        working-directory: gateway
+        run: ruff check .
+
+      - name: Type-check (mypy)
+        working-directory: gateway
+        run: mypy app
+
+      - name: Run pytest
+        working-directory: gateway
+        run: pytest --maxfail=1
+
+  # Phase 4 end-to-end smoke test. Validates the full HTTP path against a
+  # real Postgres: cache check → compression → router → LiteLLM (mocked) →
+  # request_logger → requests table. Run after the unit-test job so basic
+  # failures short-circuit before we burn CI minutes on the heavier
+  # end-to-end run.
+  smoke:
+    name: Phase 4 smoke test (e2e)
+    runs-on: ubuntu-latest
+    needs: test
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tokenpilot
+          POSTGRES_PASSWORD: tokenpilot
+          POSTGRES_DB: tokenpilot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tokenpilot -d tokenpilot_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://tokenpilot:tokenpilot@localhost:5432/tokenpilot_test
+      DATABASE_URL_SYNC: postgresql+psycopg2://tokenpilot:tokenpilot@localhost:5432/tokenpilot_test
+      LOG_LEVEL: WARNING
+      PYTHON_VERSION: "3.12"
+      # ``tokenpilot_test`` already exists thanks to the service health
+      # check, but we belt-and-suspenders the wait for CI cold-starts.
+      TEST_PG_HOST: localhost
+      TEST_PG_PORT: "5432"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        working-directory: gateway
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Wait for Postgres
+        run: |
+          for i in $(seq 1 30); do
+            if pg_isready -h localhost -p 5432 -U tokenpilot -d tokenpilot_test >/dev/null 2>&1; then
+              echo "postgres ready after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "postgres did not become ready in 30s" >&2
+          exit 1
+
+      - name: Run migrations
+        working-directory: gateway
+        run: alembic upgrade head
+
+      - name: Run Phase 4 smoke test
+        working-directory: gateway
+        run: pytest -v tests/test_phase4_smoke.py
