@@ -133,5 +133,6 @@ async def iter_sse_chunks(
             )
         except Exception:
             continue
-        yield f"data: {json.dumps(payload, default=str)}\n\n"
+        # Compact separators — OpenAI emits no whitespace in SSE frames.
+        yield f"data: {json.dumps(payload, separators=(',', ':'), default=str)}\n\n"
     yield "data: [DONE]\n\n"

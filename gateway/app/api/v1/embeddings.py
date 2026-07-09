@@ -59,10 +59,14 @@ async def embeddings(
             error_code=type(exc).__name__,
             error_message=str(exc)[:500],
         )
+        # Commit NOW: the HTTPException below propagates through the
+        # ``get_session`` dependency, whose exception branch rolls the
+        # session back — without this commit the error row is lost.
+        await session.commit()
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Provider error: {exc}",
-        )
+        ) from exc
 
     data: list[dict] = []
     usage_obj = attr_or_key(response, "usage", {}) or {}

@@ -82,7 +82,7 @@ export function Header({
             >
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
               <span className="font-mono text-[11px] text-slate-300">
-                {getApiBase()}
+                {getApiBase() || "same origin (/v1 proxy)"}
               </span>
             </button>
           )}

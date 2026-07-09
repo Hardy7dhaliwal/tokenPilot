@@ -38,3 +38,6 @@ node_modules/
 .next/
 out/
 *.tsbuildinfo
+
+# Generated code dumps
+repomix-output.xml

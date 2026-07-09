@@ -153,11 +153,13 @@ async def test_run_compression_bypass_when_feature_disabled():
     def _counter(model: str, text: str) -> int:
         return 5
 
-    with patch("app.api.v1.chat.get_compression_config", return_value=cfg_off):
-        with patch("litellm.token_counter", side_effect=_counter):
-            result = await _run_compression(
-                body, enable_compression=True, service=svc
-            )
+    with (
+        patch("app.api.v1.chat.get_compression_config", return_value=cfg_off),
+        patch("litellm.token_counter", side_effect=_counter),
+    ):
+        result = await _run_compression(
+            body, enable_compression=True, service=svc
+        )
 
     assert result.compression_applied is False
     # When feature is disabled, we still want tokens for the header.

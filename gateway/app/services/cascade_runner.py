@@ -79,9 +79,7 @@ def _is_soft_failure(response_dict: dict[str, Any]) -> bool:
         return True
     msg = (((first_choice or {}).get("message") or {}) or {})
     content = msg.get("content")
-    if content is None or (isinstance(content, str) and not content.strip()):
-        return True
-    return False
+    return content is None or (isinstance(content, str) and not content.strip())
 
 
 def _is_hard_failure(exc: BaseException) -> bool:

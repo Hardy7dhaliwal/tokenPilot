@@ -88,6 +88,15 @@ needs_postgres = pytest.mark.skipif(
 @pytest_asyncio.fixture
 async def engine():
     """A fresh async engine with schema reset between tests."""
+    # The app's module-level engine (used by background loggers via
+    # ``async_session_factory``) pools connections bound to whichever event
+    # loop last used them. Each test runs in its own loop, so stale pooled
+    # connections from a previous test raise on reuse — dispose them here,
+    # inside THIS test's loop, before any DB work happens.
+    from app.db.session import async_engine as shared_engine
+
+    await shared_engine.dispose()
+
     settings = reload_settings().app
     eng = create_async_engine(settings.database_url, poolclass=NullPool)
     async with eng.begin() as conn:
@@ -169,11 +178,26 @@ class _AttrDict:
     def __getitem__(self, key: str) -> Any:
         return getattr(self, key)
 
-    def model_dump(self, exclude_none: bool = False) -> dict[str, Any]:  # pragma: no cover
-        d = {k: v for k, v in vars(self).items() if not k.startswith("_")}
+    def model_dump(self, exclude_none: bool = False) -> dict[str, Any]:
+        # Recursive: nested _AttrDicts (choices, usage, message) must become
+        # plain dicts or JSONResponse fails with "not JSON serializable".
+        d = _to_plain(self)
         if exclude_none:
             d = {k: v for k, v in d.items() if v is not None}
         return d
+
+
+def _to_plain(obj: Any) -> Any:
+    """Recursively convert ``_AttrDict`` trees into plain dicts / lists."""
+    if isinstance(obj, _AttrDict):
+        return {
+            k: _to_plain(v) for k, v in vars(obj).items() if not k.startswith("_")
+        }
+    if isinstance(obj, list):
+        return [_to_plain(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _to_plain(v) for k, v in obj.items()}
+    return obj
 
 
 def make_chat_response(

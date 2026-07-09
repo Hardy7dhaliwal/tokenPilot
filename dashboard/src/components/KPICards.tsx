@@ -14,7 +14,9 @@ export function KPICards({ data }: { data: OverviewResponse }) {
   const savings = Number(data.total_savings_usd);
   const savingsPct =
     baseline > 0 ? Math.min(Math.max(savings / baseline, 0), 9.99) : 0;
-  const savingsUp = savingsPct >= 0;
+  // Direction is judged on the raw (unclamped) figure — the clamp above
+  // is display-only and would otherwise make this always true.
+  const savingsUp = savings >= 0;
 
   return (
     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">

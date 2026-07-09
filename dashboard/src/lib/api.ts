@@ -24,10 +24,16 @@ export function clearApiKey(): void {
   window.localStorage.removeItem(KEY_STORAGE);
 }
 
+/**
+ * Base URL for API calls. Empty string means "same origin" — paths like
+ * `/v1/analytics/...` then hit the Next.js rewrite (`/v1/:path*` →
+ * GATEWAY_URL), which is the default dev/prod setup. A stored value
+ * (e.g. `http://localhost:8080`) targets the gateway directly via CORS.
+ */
 export function getApiBase(): string {
-  if (typeof window === "undefined") return "/api";
+  if (typeof window === "undefined") return "";
   const fromStorage = window.localStorage.getItem(API_BASE_STORAGE);
-  return fromStorage && fromStorage.trim() ? fromStorage : "/api";
+  return fromStorage && fromStorage.trim() ? fromStorage : "";
 }
 
 export function setApiBase(url: string): void {
@@ -57,7 +63,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   const res = await fetch(url, { ...init, headers });
   if (res.status === 401) {
+    // The stored key is invalid/revoked. Clear it and send the user to
+    // the login page — AuthGate only checks on mount, so without this
+    // the dashboard would sit on stale errors until a manual refresh.
     clearApiKey();
+    if (
+      typeof window !== "undefined" &&
+      !window.location.pathname.startsWith("/login")
+    ) {
+      window.location.replace("/login");
+    }
   }
   if (!res.ok) {
     let detail = res.statusText;

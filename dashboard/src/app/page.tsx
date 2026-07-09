@@ -27,12 +27,17 @@ export default function Page() {
 function Dashboard() {
   const [range, setRange] = useState<RangeValue>(7);
 
-  // Sync range to URL hash on first mount.
+  // Sync range from the URL hash on mount AND on back/forward navigation.
   useEffect(() => {
-    const h = parseInt(window.location.hash.replace("#", ""), 10);
-    if (RANGE_VALUES.includes(h as RangeValue)) {
-      setRange(h as RangeValue);
-    }
+    const readHash = () => {
+      const h = parseInt(window.location.hash.replace("#", ""), 10);
+      if (RANGE_VALUES.includes(h as RangeValue)) {
+        setRange(h as RangeValue);
+      }
+    };
+    readHash();
+    window.addEventListener("hashchange", readHash);
+    return () => window.removeEventListener("hashchange", readHash);
   }, []);
 
   function changeRange(next: RangeValue) {

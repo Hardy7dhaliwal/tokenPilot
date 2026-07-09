@@ -9,8 +9,9 @@ Four layers sit between the request and the LiteLLM call:
 2. **Compression** (Phase 4) — deterministic text reduction + history
    trimming. Runs immediately on a cache miss, mutates
    ``body.messages`` in-place so every downstream consumer (router,
-   cascade, LiteLLM, and the cache populator via closure) sees the
-   smaller prompt uniformly. Per-key opt-in: ``APIKey.enable_compression``.
+   cascade, LiteLLM) sees the smaller prompt uniformly. The cache
+   populator uses a pre-compression snapshot so cache keys stay aligned
+   with the lookup key. Per-key opt-in: ``APIKey.enable_compression``.
 3. **Complexity router** (Phase 3) — token-count tier → dispatched model
    mapping. Skipped on streaming. Runs after compression so the tier
    reflects the *compressed* prompt size.
@@ -79,21 +80,29 @@ log = get_logger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def _model_kwargs(body: ChatCompletionRequest) -> dict[str, Any]:
-    """Translate an OpenAI-shaped request into LiteLLM kwargs (drop stream flag).
+# Fields that are handled explicitly by the endpoint and must never be
+# forwarded through ``**kwargs``: ``model`` is passed separately (the
+# CascadeRunner swaps it per attempt), ``messages`` is passed separately
+# (compression mutates it), and ``stream`` is decided by the caller.
+_NON_FORWARDED_FIELDS = frozenset({"model", "messages", "stream"})
 
-    ``model`` is NOT included — callers pass it separately so the
-    :class:`CascadeRunner` can swap it on each attempt.
+
+def _model_kwargs(body: ChatCompletionRequest) -> dict[str, Any]:
+    """Translate an OpenAI-shaped request into LiteLLM kwargs.
+
+    Forwards every set field — including ``extra="allow"`` passthrough
+    fields such as ``tools``, ``tool_choice``, and ``response_format`` —
+    except the ones the endpoint handles explicitly. ``None`` values are
+    dropped so provider defaults apply; LiteLLM's ``drop_params`` handles
+    any field a given provider doesn't support.
     """
-    kwargs: dict[str, Any] = {
-        "temperature": body.temperature,
-        "top_p": body.top_p,
-        "max_tokens": body.max_tokens,
-        "stop": body.stop,
-        "user": body.user,
-        "seed": body.seed,
-    }
-    return {k: v for k, v in kwargs.items() if v is not None}
+    kwargs = body.model_dump(exclude_none=True, exclude=set(_NON_FORWARDED_FIELDS))
+    return kwargs
+
+
+def _sse_json(payload: Any) -> str:
+    """Compact JSON for SSE frames — OpenAI emits no separator whitespace."""
+    return json.dumps(payload, separators=(",", ":"), default=str)
 
 
 def _non_stream_response_to_dict(response: Any) -> dict[str, Any]:
@@ -121,9 +130,7 @@ def _is_cache_eligible(
     """Composite eligibility check: feature flag + bypass header + stream + tools."""
     if not features_cache or bypass_cache or body.stream:
         return False
-    if has_tool_payload(body):
-        return False
-    return True
+    return not has_tool_payload(body)
 
 
 async def _run_compression(
@@ -448,6 +455,11 @@ async def _non_stream(
     compression = CompressionResult(
         compression_applied=False, tokens_before=0, tokens_after=0
     )
+    # Snapshot the body BEFORE compression mutates ``body.messages``. The
+    # cache lookup earlier in the pipeline keyed on the original messages,
+    # so the populate step must use the same key — otherwise entries are
+    # stored under the compressed key and future lookups never hit.
+    cache_body = body.model_copy() if cache_eligible else None
     try:
         # -- Phase 4: compression (mutates body.messages) -------------------
         compression = await _run_compression(
@@ -533,12 +545,12 @@ async def _non_stream(
 
         # ---- cache populate (BackgroundTask) ------------------------------
         background = None
-        if cache_eligible:
+        if cache_eligible and cache_body is not None:
             background = BackgroundTask(
                 _make_cache_populator(
                     cache=cache,
                     api_key_id=str(api_key.id),
-                    body=body,
+                    body=cache_body,
                     response_dict=response_dict,
                     exact_ttl=api_key.exact_cache_ttl,
                     semantic_ttl=api_key.semantic_cache_ttl,
@@ -573,12 +585,16 @@ async def _non_stream(
                 compression_input_tokens_before=compression.tokens_before,
                 compression_input_tokens_after=compression.tokens_after,
             )
+            # Commit NOW: the HTTPException below propagates through the
+            # ``get_session`` dependency, whose exception branch rolls the
+            # session back — without this commit the error row is lost.
+            await session.commit()
         except Exception:
             pass
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"Provider error: {exc}",
-        )
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +653,7 @@ async def _stream(
             stats.error_code = type(exc).__name__
             stats.error_message = str(exc)
             yield (
-                f"data: {json.dumps({'error': {'message': str(exc)}}, default=str)}\n\n"
+                f"data: {_sse_json({'error': {'message': str(exc)}})}\n\n"
                 "data: [DONE]\n\n"
             )
             return
@@ -649,7 +665,7 @@ async def _stream(
                     payload = chunk_to_stream_dict(
                         chunk, completion_id=completion_id, model=body.model
                     )
-                    yield f"data: {json.dumps(payload, default=str)}\n\n"
+                    yield f"data: {_sse_json(payload)}\n\n"
                 stats.status = "success"
             except asyncio.CancelledError:
                 stats.status = "error"
@@ -661,7 +677,7 @@ async def _stream(
                 stats.error_code = type(exc).__name__
                 stats.error_message = str(exc)
                 yield (
-                    f"data: {json.dumps({'error': {'message': str(exc)}}, default=str)}\n\n"
+                    f"data: {_sse_json({'error': {'message': str(exc)}})}\n\n"
                     "data: [DONE]\n\n"
                 )
                 return
@@ -672,7 +688,7 @@ async def _stream(
             payload = chunk_to_stream_dict(
                 chunk, completion_id=completion_id, model=body.model
             )
-            yield f"data: {json.dumps(payload, default=str)}\n\n"
+            yield f"data: {_sse_json(payload)}\n\n"
             yield "data: [DONE]\n\n"
             stats.status = "success"
 

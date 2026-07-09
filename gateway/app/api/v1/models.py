@@ -4,13 +4,14 @@ from __future__ import annotations
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 
+from app.api.deps import APIKeyDep
 from app.core.pricing import load_pricing
 
 router = APIRouter()
 
 
 @router.get("/models")
-async def list_models() -> JSONResponse:
+async def list_models(api_key: APIKeyDep) -> JSONResponse:
     pricing = load_pricing()
     models = []
     for model_id, entry in pricing.items():

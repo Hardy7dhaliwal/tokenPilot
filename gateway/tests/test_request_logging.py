@@ -5,6 +5,7 @@ from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.db.models import APIKey, Request
 from app.services.request_logger import RequestLogger, log_request_stats
@@ -15,7 +16,7 @@ pytestmark = [needs_postgres, pytest.mark.asyncio]
 
 
 async def test_log_request_persists_costs(db_session):
-    raw, hsh, prefix = "x", "h", "p"
+    hsh, prefix = "h", "p"
     api_key = APIKey(key_hash=hsh, key_prefix=prefix, name="k", is_active=True)
     db_session.add(api_key)
     await db_session.commit()
@@ -41,7 +42,7 @@ async def test_log_request_persists_costs(db_session):
 
 
 async def test_log_request_uses_baseline_for_savings(db_session):
-    raw, hsh, prefix = "x", "h", "p"
+    hsh, prefix = "h", "p"
     api_key = APIKey(key_hash=hsh, key_prefix=prefix, name="k", is_active=True)
     db_session.add(api_key)
     await db_session.commit()
@@ -70,7 +71,7 @@ async def test_log_request_uses_baseline_for_savings(db_session):
 
 
 async def test_log_request_records_error_status(db_session):
-    raw, hsh, prefix = "x", "h", "p"
+    hsh, prefix = "h", "p"
     api_key = APIKey(key_hash=hsh, key_prefix=prefix, name="k", is_active=True)
     db_session.add(api_key)
     await db_session.commit()
@@ -123,8 +124,7 @@ async def test_log_request_stats_creates_row(engine):
     await log_request_stats(stats)
 
     # Read back from the engine.
-    from sqlalchemy.ext.asyncio import async_sessionmaker as _af
-    async with _af(engine, expire_on_commit=False)() as session:
+    async with async_sessionmaker(engine, expire_on_commit=False)() as session:
         rows = (await session.execute(select(Request))).scalars().all()
         assert any(r.id == stats.request_id for r in rows)
         row = next(r for r in rows if r.id == stats.request_id)

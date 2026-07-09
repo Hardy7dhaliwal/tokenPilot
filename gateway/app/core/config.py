@@ -8,6 +8,7 @@ Priority order (highest first):
 """
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,36 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # ``gateway/app/core/config.py`` → parents[3] is the repo root where
 # ``config/default.yaml`` and ``.env`` live.
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def env_override(name: str) -> str | None:
+    """Return a non-empty environment value for ``name``, else ``None``.
+
+    Used by the YAML-backed config views (cache / compression) to honour
+    the env vars documented in ``.env.example`` — env wins over YAML.
+    """
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return None
+    return value.strip()
+
+
+def parse_bool(value: str) -> bool:
+    """Parse an env-style boolean (``1``/``true``/``yes``/``on``)."""
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def get_config_dir() -> Path:
+    """Directory holding ``default.yaml`` and ``pricing.yaml``.
+
+    ``TOKENPILOT_CONFIG_DIR`` overrides the repo-relative default — required
+    in the Docker image, where the app is copied to ``/app`` and the
+    repo-root-relative path would resolve to ``/config``.
+    """
+    override = os.environ.get("TOKENPILOT_CONFIG_DIR")
+    if override:
+        return Path(override)
+    return PROJECT_ROOT / "config"
 
 
 class AppSettings(BaseSettings):
@@ -95,7 +126,7 @@ class Settings:
 def get_settings() -> Settings:
     """Return the cached composite Settings instance."""
     app_settings = AppSettings()
-    yaml_path = PROJECT_ROOT / "config" / "default.yaml"
+    yaml_path = get_config_dir() / "default.yaml"
     yaml_data: dict[str, Any] = {}
     if yaml_path.exists():
         with yaml_path.open("rb") as fh:
@@ -104,6 +135,22 @@ def get_settings() -> Settings:
 
 
 def reload_settings() -> Settings:
-    """Clear the cache and reload. Useful in tests."""
+    """Clear the cache and reload. Useful in tests.
+
+    Also clears the caches derived from settings (cache / router /
+    compression config views and the pricing table) so nothing serves a
+    stale snapshot after a reload.
+    """
     get_settings.cache_clear()
+    # Local imports avoid a circular dependency: these modules import
+    # ``get_settings`` from here at module level.
+    from app.core.cache_config import get_cache_config
+    from app.core.compression_config import get_compression_config
+    from app.core.pricing import load_pricing
+    from app.core.router_config import get_router_config
+
+    get_cache_config.cache_clear()
+    get_compression_config.cache_clear()
+    get_router_config.cache_clear()
+    load_pricing.cache_clear()
     return get_settings()

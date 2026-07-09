@@ -32,11 +32,17 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Any
 
-from app.core.config import get_settings
+from app.core.config import env_override, get_settings, parse_bool
 
 
 class CompressionConfig:
-    """Strongly-typed view over ``settings.yaml['compression']``."""
+    """Strongly-typed view over ``settings.yaml['compression']`` + env overrides.
+
+    Env overrides (documented in ``.env.example``) win over YAML:
+    ``COMPRESSION_ENABLED``, ``COMPRESSION_MAX_HISTORY_TOKENS``,
+    ``COMPRESSION_MIN_MESSAGES_TO_KEEP``, ``COMPRESSION_TOKEN_COUNT_MODEL``,
+    ``COMPRESSION_TOKEN_COUNTER_TIMEOUT_SECONDS``.
+    """
 
     def __init__(self, raw: dict[str, Any]) -> None:
         self._raw = raw
@@ -46,8 +52,13 @@ class CompressionConfig:
     @property
     def enabled(self) -> bool:
         """True iff both the master ``features.compression`` flag AND the
-        per-section ``compression.enabled`` are true."""
-        if not bool(self._raw.get("enabled", True)):
+        per-section ``compression.enabled`` (or ``COMPRESSION_ENABLED``
+        env override) are true."""
+        env = env_override("COMPRESSION_ENABLED")
+        section_on = (
+            parse_bool(env) if env is not None else bool(self._raw.get("enabled", True))
+        )
+        if not section_on:
             return False
         return bool(get_settings().features.get("compression", False))
 
@@ -58,12 +69,18 @@ class CompressionConfig:
         """Hard ceiling on input tokens after trim. If the (compressed)
         messages still exceed this we drop oldest non-system / non-final-user
         messages until we fit."""
+        env = env_override("COMPRESSION_MAX_HISTORY_TOKENS")
+        if env is not None:
+            return int(env)
         return int(self._raw.get("max_history_tokens", 6000))
 
     @property
     def min_messages_to_keep(self) -> int:
         """Never trim below this many messages (safety net so we always
         preserve at least a system + a final user turn)."""
+        env = env_override("COMPRESSION_MIN_MESSAGES_TO_KEEP")
+        if env is not None:
+            return int(env)
         return int(self._raw.get("min_messages_to_keep", 2))
 
     @property
@@ -81,6 +98,9 @@ class CompressionConfig:
         """Cheap tokenizer used purely for the input-token accounting on the
         compression delta. Defaults to ``router.token_count_model`` so we
         keep the two counters in sync."""
+        env = env_override("COMPRESSION_TOKEN_COUNT_MODEL")
+        if env is not None:
+            return env
         router_tcm = get_settings().yaml.get("router", {}).get(
             "token_count_model", "gpt-3.5-turbo"
         )
@@ -88,6 +108,9 @@ class CompressionConfig:
 
     @property
     def token_counter_timeout_seconds(self) -> float:
+        env = env_override("COMPRESSION_TOKEN_COUNTER_TIMEOUT_SECONDS")
+        if env is not None:
+            return float(env)
         return float(self._raw.get("token_counter_timeout_seconds", 2.0))
 
 

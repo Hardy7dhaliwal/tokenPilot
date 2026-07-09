@@ -24,7 +24,6 @@ from app.services.cascade_runner import (
 )
 from app.services.complexity_router import RoutingDecision
 
-
 # ---------------------------------------------------------------------------
 # Stub service + fakes
 # ---------------------------------------------------------------------------

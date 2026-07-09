@@ -23,6 +23,7 @@ Cross-tenant isolation: every Redis key is namespaced by ``api_key_id``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import secrets
@@ -193,10 +194,8 @@ class CacheService:
     async def aclose(self) -> None:
         """Close the underlying Redis client. Safe to call multiple times."""
         if self._redis is not None and self._owns_client:
-            try:
+            with contextlib.suppress(Exception):  # pragma: no cover
                 await self._redis.aclose()
-            except Exception:  # pragma: no cover
-                pass
             self._redis = None
 
     # -- key derivation ------------------------------------------------------

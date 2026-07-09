@@ -42,8 +42,10 @@ services:
 
   gateway:
     build:
-      context: ./gateway
-      dockerfile: Dockerfile
+      # Repo-root context so the image can include config/ (pricing,
+      # feature flags) next to the gateway code.
+      context: .
+      dockerfile: gateway/Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:

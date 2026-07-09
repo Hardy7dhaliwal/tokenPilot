@@ -117,7 +117,7 @@ def _compress_str(text: str) -> str:
 
 
 async def _count_tokens(
-    messages: Iterable[ChatMessage], *, model: str, timeout: float
+    messages: Iterable[ChatMessage], *, model: str, timeout: float  # noqa: ASYNC109
 ) -> int:
     """Best-effort token count for input messages.
 
